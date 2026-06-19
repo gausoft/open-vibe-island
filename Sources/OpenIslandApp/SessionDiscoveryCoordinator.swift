@@ -16,8 +16,11 @@ final class SessionDiscoveryCoordinator {
         var openCodeRecordsNeedPrune: Bool
         var cursorRecords: [CursorTrackedSessionRecord]
         var cursorRecordsNeedPrune: Bool
+        var piRecords: [PiTrackedSessionRecord]
+        var piRecordsNeedPrune: Bool
         var discoveredCodexRecords: [CodexTrackedSessionRecord]
         var discoveredClaudeSessions: [AgentSession]
+        var discoveredPiRecords: [PiTrackedSessionRecord]
         var hooksBinaryURL: URL?
     }
 
@@ -49,6 +52,9 @@ final class SessionDiscoveryCoordinator {
     private let cursorSessionRegistry = CursorSessionRegistry()
 
     @ObservationIgnored
+    private let piSessionRegistry = PiSessionRegistry()
+
+    @ObservationIgnored
     let codexRolloutWatcher = CodexRolloutWatcher()
 
     @ObservationIgnored
@@ -56,6 +62,9 @@ final class SessionDiscoveryCoordinator {
 
     @ObservationIgnored
     private let claudeTranscriptDiscovery = ClaudeTranscriptDiscovery()
+
+    @ObservationIgnored
+    private let piSessionDiscovery = PiSessionDiscovery()
 
     @ObservationIgnored
     private var codexSessionPersistenceTask: Task<Void, Never>?
@@ -68,6 +77,9 @@ final class SessionDiscoveryCoordinator {
 
     @ObservationIgnored
     private var cursorSessionPersistenceTask: Task<Void, Never>?
+
+    @ObservationIgnored
+    private var piSessionPersistenceTask: Task<Void, Never>?
 
     private var state: SessionState {
         get { stateAccessor?() ?? SessionState() }
@@ -95,8 +107,12 @@ final class SessionDiscoveryCoordinator {
         let allCursor = (try? cursorSessionRegistry.load()) ?? []
         let cursorRecords = allCursor.filter { $0.updatedAt >= cutoff && $0.shouldRestoreToLiveState }
 
+        let allPi = (try? piSessionRegistry.load()) ?? []
+        let piRecords = allPi.filter { $0.updatedAt >= cutoff && $0.shouldRestoreToLiveState }
+
         let discoveredCodex = codexRolloutDiscovery.discoverRecentSessions()
         let discoveredClaude = claudeTranscriptDiscovery.discoverRecentSessions()
+        let discoveredPi = piSessionDiscovery.discoverRecentSessions()
 
         return StartupDiscoveryPayload(
             codexRecords: codexRecords,
@@ -107,8 +123,11 @@ final class SessionDiscoveryCoordinator {
             openCodeRecordsNeedPrune: openCodeRecords != allOpenCode,
             cursorRecords: cursorRecords,
             cursorRecordsNeedPrune: cursorRecords != allCursor,
+            piRecords: piRecords,
+            piRecordsNeedPrune: piRecords != allPi,
             discoveredCodexRecords: discoveredCodex,
             discoveredClaudeSessions: discoveredClaude,
+            discoveredPiRecords: discoveredPi,
             hooksBinaryURL: HooksBinaryLocator.locate(
                 executableDirectory: Bundle.main.executableURL?.deletingLastPathComponent()
             )
@@ -130,6 +149,9 @@ final class SessionDiscoveryCoordinator {
         }
         if payload.cursorRecordsNeedPrune {
             try? cursorSessionRegistry.save(payload.cursorRecords)
+        }
+        if payload.piRecordsNeedPrune {
+            try? piSessionRegistry.save(payload.piRecords)
         }
 
         // Restore persisted Codex sessions.
@@ -159,6 +181,13 @@ final class SessionDiscoveryCoordinator {
             onStatusMessage?("Restored \(payload.cursorRecords.count) recent Cursor session(s) from local registry.")
         }
 
+        // Restore persisted pi sessions.
+        if !payload.piRecords.isEmpty {
+            let restoredSessions = payload.piRecords.map(\.restorableSession)
+            state = SessionState(sessions: mergeDiscoveredSessions(restoredSessions))
+            onStatusMessage?("Restored \(payload.piRecords.count) recent pi session(s) from local registry.")
+        }
+
         // Merge discovered Codex sessions.
         if !payload.discoveredCodexRecords.isEmpty {
             let mergedSessions = mergeDiscoveredSessions(payload.discoveredCodexRecords.map(\.session))
@@ -173,6 +202,14 @@ final class SessionDiscoveryCoordinator {
             state = SessionState(sessions: mergedSessions)
             scheduleClaudeSessionPersistence()
             onStatusMessage?("Discovered \(payload.discoveredClaudeSessions.count) recent Claude session(s) from local transcripts.")
+        }
+
+        // Merge discovered pi sessions (from the live process registry).
+        if !payload.discoveredPiRecords.isEmpty {
+            let mergedSessions = mergeDiscoveredSessions(payload.discoveredPiRecords.map(\.session))
+            state = SessionState(sessions: mergedSessions)
+            schedulePiSessionPersistence()
+            onStatusMessage?("Discovered \(payload.discoveredPiRecords.count) recent pi session(s) from local registry.")
         }
 
         // Sync rollout tracking with current sessions.
@@ -231,6 +268,7 @@ final class SessionDiscoveryCoordinator {
         merged.claudeMetadata = mergeClaudeMetadata(existing.claudeMetadata, discovered.claudeMetadata)
         merged.openCodeMetadata = mergeOpenCodeMetadata(existing.openCodeMetadata, discovered.openCodeMetadata)
         merged.cursorMetadata = mergeCursorMetadata(existing.cursorMetadata, discovered.cursorMetadata)
+        merged.piMetadata = mergePiMetadata(existing.piMetadata, discovered.piMetadata)
         // Once a session is identified as a Codex.app session by any source
         // (hook or rediscovery), preserve that flag so liveness uses the
         // app-level check instead of subprocess polling.
@@ -286,6 +324,31 @@ final class SessionDiscoveryCoordinator {
             currentCommandPreview: discovered.currentCommandPreview ?? existing.currentCommandPreview,
             model: discovered.model ?? existing.model,
             transcriptPath: discovered.transcriptPath ?? existing.transcriptPath
+        )
+        return merged.isEmpty ? nil : merged
+    }
+
+    private func mergePiMetadata(
+        _ existing: PiSessionMetadata?,
+        _ discovered: PiSessionMetadata?
+    ) -> PiSessionMetadata? {
+        guard let existing else {
+            return discovered?.isEmpty == true ? nil : discovered
+        }
+
+        guard let discovered else {
+            return existing.isEmpty ? nil : existing
+        }
+
+        let merged = PiSessionMetadata(
+            transcriptPath: discovered.transcriptPath ?? existing.transcriptPath,
+            initialUserPrompt: existing.initialUserPrompt ?? discovered.initialUserPrompt ?? discovered.lastUserPrompt,
+            lastUserPrompt: discovered.lastUserPrompt ?? existing.lastUserPrompt,
+            lastAssistantMessage: discovered.lastAssistantMessage ?? existing.lastAssistantMessage,
+            currentTool: discovered.currentTool ?? existing.currentTool,
+            currentToolInputPreview: discovered.currentToolInputPreview ?? existing.currentToolInputPreview,
+            model: discovered.model ?? existing.model,
+            sessionId: discovered.sessionId ?? existing.sessionId
         )
         return merged.isEmpty ? nil : merged
     }
@@ -509,6 +572,24 @@ final class SessionDiscoveryCoordinator {
         let registry = openCodeSessionRegistry
 
         openCodeSessionPersistenceTask = Self.persistenceTask {
+            try registry.save(records)
+        }
+    }
+
+    func schedulePiSessionPersistence() {
+        piSessionPersistenceTask?.cancel()
+
+        let records = state.sessions
+            .filter {
+                $0.tool == .pi
+                    && $0.isTrackedLiveSession
+                    && $0.updatedAt >= Date.now.addingTimeInterval(-86_400)
+                    && ($0.jumpTarget != nil || $0.piMetadata?.transcriptPath != nil)
+            }
+            .map(PiTrackedSessionRecord.init(session:))
+        let registry = piSessionRegistry
+
+        piSessionPersistenceTask = Self.persistenceTask {
             try registry.save(records)
         }
     }

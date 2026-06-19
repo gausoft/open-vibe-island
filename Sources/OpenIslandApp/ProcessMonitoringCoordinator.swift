@@ -33,6 +33,9 @@ final class ProcessMonitoringCoordinator {
     let activeAgentProcessDiscovery = ActiveAgentProcessDiscovery()
 
     @ObservationIgnored
+    private let piSessionDiscovery = PiSessionDiscovery()
+
+    @ObservationIgnored
     private let terminalSessionAttachmentProbe = TerminalSessionAttachmentProbe()
 
     @ObservationIgnored
@@ -251,6 +254,8 @@ final class ProcessMonitoringCoordinator {
             payload.sessionID
         case let .cursorSessionMetadataUpdated(payload):
             payload.sessionID
+        case let .piSessionMetadataUpdated(payload):
+            payload.sessionID
         case let .actionableStateResolved(payload):
             payload.sessionID
         }
@@ -405,6 +410,17 @@ final class ProcessMonitoringCoordinator {
                 if !isStale {
                     aliveIDs.insert(session.id)
                 }
+            }
+        }
+
+        // pi sessions: liveness comes from pi's own process registry
+        // (`~/.pi/agent/statusbridge/registry/<pid>.json`), not from ps/lsof.
+        // A registry entry whose sessionId matches keeps the session alive.
+        let piSessions = sessions.filter { $0.tool == .pi && !$0.isDemoSession }
+        if !piSessions.isEmpty {
+            let livePiSessionIDs = piSessionDiscovery.liveSessionIDs()
+            for session in piSessions where livePiSessionIDs.contains(session.id) {
+                aliveIDs.insert(session.id)
             }
         }
 
@@ -1015,6 +1031,8 @@ final class ProcessMonitoringCoordinator {
             return "Cursor \(session.id.prefix(8))"
         case .kimiCLI:
             return "Kimi \(session.id.prefix(8))"
+        case .pi:
+            return "pi \(session.id.prefix(8))"
         }
     }
 }
